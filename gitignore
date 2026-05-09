@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.env
+
+# generated files, dont commit these
+aggregated_summary.json
+master_emotion_data.json
+
+# audience data (each client keeps their own copy)
+client_data/
+user_data/
+
+# misc
+.DS_Store
+__pycache__/
+*.pyc
