@@ -1,52 +1,87 @@
 // server.js
-// express API that sits between the React frontend and the python data pipeline
-// run this alongside `npm run dev` in a second terminal
-
 import 'dotenv/config'
 import express from 'express'
-import { readFileSync, existsSync } from 'fs'
+import { readFileSync, existsSync, readdirSync } from 'fs'
 import { execSync } from 'child_process'
 import path from 'path'
 import { fileURLToPath } from 'url'
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const app  = express()
-const PORT = 3001
-
-const SUMMARY_FILE  = path.join(__dirname, 'aggregated_summary.json')
+const __dirname     = path.dirname(fileURLToPath(import.meta.url))
+const app           = express()
+const PORT          = 3001
+const SESSIONS_DIR  = path.join(__dirname, 'sessions')
 const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY
 
 app.use(express.json())
 
-// serves the aggregated emotion data to the React dashboard
-app.get('/api/emotion-data', (req, res) => {
-    if (!existsSync(SUMMARY_FILE)) {
-        try {
-            console.log('[server] summary missing, running aggregate_fixed.py...')
-            execSync('python aggregate_fixed.py', { stdio: 'inherit' })
-        } catch {
-            return res.status(500).json({ error: 'run aggregate_fixed.py first' })
-        }
-    }
+// list all available session folders
+app.get('/api/sessions', (req, res) => {
     try {
-        const data = JSON.parse(readFileSync(SUMMARY_FILE, 'utf-8'))
-        res.json(data)
+        if (!existsSync(SESSIONS_DIR)) return res.json({ sessions: [] })
+        const sessions = readdirSync(SESSIONS_DIR, { withFileTypes: true })
+            .filter(d => d.isDirectory())
+            .map(d => d.name)
+        res.json({ sessions })
     } catch {
-        res.status(500).json({ error: 'could not read aggregated_summary.json' })
+        res.status(500).json({ error: 'could not list sessions' })
     }
 })
 
-// calls Claude with the aggregated data, returns 3 coaching tips
+// pull and aggregate data for a specific session
+app.get('/api/emotion-data', (req, res) => {
+    const session = req.query.session
+    if (!session) return res.status(400).json({ error: 'pass ?session=ID' })
+
+    const summaryPath = path.join(SESSIONS_DIR, session, 'summary.json')
+
+    // run aggregation if summary doesn't exist yet
+    if (!existsSync(summaryPath)) {
+        try {
+            // pull latest from github first
+            console.log(`[server] pulling latest data for session ${session}...`)
+            execSync('git pull origin main --quiet', { stdio: 'inherit' })
+            execSync(`python aggregate_fixed.py --session ${session}`, { stdio: 'inherit' })
+        } catch (e) {
+            return res.status(500).json({
+                error: `aggregation failed for session "${session}". make sure JSONL files exist in sessions/${session}/`
+            })
+        }
+    }
+
+    try {
+        const data = JSON.parse(readFileSync(summaryPath, 'utf-8'))
+        res.json(data)
+    } catch {
+        res.status(500).json({ error: 'could not read summary.json' })
+    }
+})
+
+// force re-aggregate a session (useful after audience members push new data)
+app.post('/api/refresh', (req, res) => {
+    const session = req.body.session
+    if (!session) return res.status(400).json({ error: 'pass { session: "ID" }' })
+    try {
+        execSync('git pull origin main --quiet', { stdio: 'inherit' })
+        execSync(`python aggregate_fixed.py --session ${session}`, { stdio: 'inherit' })
+        res.json({ ok: true, session })
+    } catch (e) {
+        res.status(500).json({ error: 'refresh failed: ' + e.message })
+    }
+})
+
+// Claude coaching tips
 app.post('/api/insights', async (req, res) => {
     if (!ANTHROPIC_KEY) {
         return res.status(500).json({ error: 'ANTHROPIC_API_KEY not set in .env' })
     }
 
-    const data       = req.body
-    const dist       = data.overall?.distribution ?? {}
-    const distrRate  = data.overall?.distraction_rate ?? 0
-    const total      = data.overall?.total_samples ?? 0
-    const timeline   = data.timeline ?? []
+    const data         = req.body
+    const dist         = data.overall?.distribution ?? {}
+    const distrRate    = data.overall?.distraction_rate ?? 0
+    const total        = data.overall?.total_samples ?? 0
+    const session      = data.session ?? 'unknown'
+    const users        = data.users ?? []
+    const timeline     = data.timeline ?? []
 
     const timelineText = timeline
         .map(b => `${b.start_str}-${b.end_str}: dominant=${b.dominant_emotion}, distracted=${b.distracted_count}/${b.count}`)
@@ -54,16 +89,16 @@ app.post('/api/insights', async (req, res) => {
 
     const prompt = `You are a presentation coach giving feedback to a professor.
 
-Here is audience emotion data from their lecture:
-
+Session: ${session}
+Audience members: ${users.join(', ')} (${users.length} people)
 Overall emotion distribution: ${JSON.stringify(dist)}
 Distraction rate: ${Math.round(distrRate * 100)}%
 Total samples: ${total}
 
-Timeline (30-second buckets):
+Timeline:
 ${timelineText}
 
-Give exactly 3 coaching tips. Reference specific time ranges where relevant.
+Give exactly 3 coaching tips. Reference specific time ranges where the data shows something notable.
 Under 200 words total. Number them 1, 2, 3. No intro sentence, just start with "1."`
 
     try {
@@ -80,21 +115,15 @@ Under 200 words total. Number them 1, 2, 3. No intro sentence, just start with "
                 messages: [{ role: 'user', content: prompt }],
             }),
         })
-
         const json = await response.json()
-        if (!response.ok) {
-            console.error('[server] anthropic error:', json)
-            return res.status(500).json({ error: json.error?.message ?? 'anthropic request failed' })
-        }
-
+        if (!response.ok) return res.status(500).json({ error: json.error?.message })
         res.json({ insights: json.content?.[0]?.text ?? 'no response' })
     } catch (e) {
-        console.error('[server] fetch error:', e)
-        res.status(500).json({ error: 'could not reach anthropic api' })
+        res.status(500).json({ error: 'anthropic call failed' })
     }
 })
 
 app.listen(PORT, () => {
     console.log(`[server] running at http://localhost:${PORT}`)
-    console.log(`[server] ANTHROPIC_API_KEY ${ANTHROPIC_KEY ? 'found' : 'MISSING -- add to .env'}`)
+    console.log(`[server] ANTHROPIC_API_KEY ${ANTHROPIC_KEY ? 'found' : 'MISSING'}`)
 })
